@@ -509,28 +509,28 @@ namespace SnipVid.Tests
         }
 
         /// <summary>
-        /// C2 (audio): a microphone adds one dshow input after the ddagrab input
-        /// and the AAC encode with an explicit video/audio map.
+        /// C2 (audio): a microphone adds one raw PCM pipe input after the ddagrab
+        /// input and the AAC encode with an explicit video/audio map.
         /// </summary>
         /// <remarks>
-        /// Oracle: the audio block in DESIGN.md section 5 - `-f dshow -i
-        /// audio=NAME`, `-c:a aac -b:a 160k -ar 48000`, `-map 0:v -map 1:a`. The
-        /// device name carries spaces and parentheses on purpose: that is what a
-        /// real Windows microphone is called, and it is the argument quoting has
-        /// to survive.
+        /// Oracle: the microphone is captured in-process by WASAPI and reaches ffmpeg
+        /// through a named pipe, exactly like system loopback, so the input group is
+        /// `-f s16le -ar 48000 -ac 2 -i \\.\pipe\...` and never a dshow device. The
+        /// pipe path carries the session and segment tokens because that is what the
+        /// recorder passes, and it is the argument quoting has to survive.
         ///
         /// Presence is checked as adjacent pairs and the order is checked too: the
         /// second input has to come after the first one, or `-map 1:a` addresses
         /// the wrong stream. The forbidden flags are re-asserted with audio on,
         /// because the audio path must not tempt anyone into a -vf or a -pix_fmt.
         /// </remarks>
-        public static void TestC2_MicOnAddsDshowInputAndAudioEncode()
+        public static void TestC2_MicOnAddsPcmPipeInputAndAudioEncode()
         {
-            const string Device = "Microphone (Realtek(R) Audio)";
+            const string MicPipe = @"\\.\pipe\snipvid-mic-2026-11-16_143002-437-seg-001";
             string[] args = FfmpegArgs.Build(
-                new FfmpegRequest(OutputPath, 0, Region, 60, 19, Device));
+                new FfmpegRequest(OutputPath, 0, Region, 60, 19, MicPipe));
 
-            int dshow = Array.IndexOf(args, "dshow");
+            int input = Array.IndexOf(args, MicPipe);
             int ddagrab = -1;
             for (int i = 0; i < args.Length; i++)
             {
@@ -540,19 +540,32 @@ namespace SnipVid.Tests
                 }
             }
 
+            // The whole mic input group, adjacency included: -f s16le is mandatory
+            // for a pipe (ffmpeg must never probe it), and -ar/-ac must describe the
+            // writer's 48 kHz s16 stereo output.
             Harness.Check(
-                "C2 mic on: -f dshow followed by -i audio=<device> immediately",
-                dshow > 0
-                    && dshow + 3 < args.Length
-                    && args[dshow - 1] == "-f"
-                    && args[dshow + 1] == "-i"
-                    && args[dshow + 2] == "audio=" + Device,
-                "dshow at " + dshow + "; argv was " + Show(args));
+                "C2 mic on: -f s16le -ar 48000 -ac 2 -i <mic pipe> is one adjacent input group",
+                input > 6
+                    && args[input - 7] == "-f"
+                    && args[input - 6] == "s16le"
+                    && args[input - 5] == "-ar"
+                    && args[input - 4] == "48000"
+                    && args[input - 3] == "-ac"
+                    && args[input - 2] == "2"
+                    && args[input - 1] == "-i",
+                "mic pipe at " + input + "; argv was " + Show(args));
 
             Harness.Check(
-                "C2 mic on: the dshow input comes after the ddagrab input",
-                dshow > ddagrab && ddagrab >= 0,
-                "ddagrab at " + ddagrab + ", dshow at " + dshow + "; argv was " + Show(args));
+                "C2 mic on: the microphone input comes after the ddagrab input",
+                input > ddagrab && ddagrab >= 0,
+                "ddagrab at " + ddagrab + ", mic pipe at " + input + "; argv was " + Show(args));
+
+            Harness.Check(
+                "C2 mic on: no dshow and no dshow buffering options remain",
+                NoToken(args, "dshow")
+                    && NoToken(args, "-thread_queue_size")
+                    && NoToken(args, "-audio_buffer_size"),
+                "argv was " + Show(args));
 
             Harness.Check(
                 "C2 mic on: -map 0:v and -map 1:a select video from input 0 and audio from input 1",
@@ -592,6 +605,61 @@ namespace SnipVid.Tests
                     && CountToken(args, OutputPath) == 1,
                 "inputs " + CountToken(args, "-i") + ", last [" + args[args.Length - 1] + "]"
                     + "; argv was " + Show(args));
+
+            // Whole-array oracle for the mic-on command line: the video-only
+            // capture of DESIGN.md section 5/5a plus exactly one raw PCM input
+            // group and the audio encode/map of section 5d. Transcribed by hand,
+            // so a missing -f s16le or a stray dshow option fails here even when
+            // the adjacency check above is edited away with it.
+            string[] expected = new string[]
+            {
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-progress", "pipe:1",
+                "-stats_period", "0.05",
+                "-f", "lavfi",
+                "-i",
+                "ddagrab=output_idx=0:framerate=60:offset_x=100:offset_y=200:video_size=640x450:draw_mouse=1",
+                "-f", "s16le",
+                "-ar", "48000",
+                "-ac", "2",
+                "-i", MicPipe,
+                "-c:v", "h264_nvenc",
+                "-preset", "p5",
+                "-tune", "hq",
+                "-cq", "19",
+                "-g", "60",
+                "-fps_mode", "cfr",
+                "-c:a", "aac",
+                "-b:a", "160k",
+                "-ar", "48000",
+                "-map", "0:v",
+                "-map", "1:a",
+                "-movflags", "+frag_keyframe+empty_moov",
+                "-flush_packets", "1",
+                OutputPath,
+            };
+
+            bool identical = args.Length == expected.Length;
+            int mismatch = -1;
+            for (int i = 0; identical && i < args.Length; i++)
+            {
+                if (args[i] != expected[i])
+                {
+                    identical = false;
+                    mismatch = i;
+                }
+            }
+
+            Harness.Check(
+                "C2 mic on: argv is the video command plus one raw PCM microphone input, element for element",
+                identical,
+                mismatch >= 0
+                    ? "first difference at index " + mismatch + ": expected ["
+                        + expected[mismatch] + "] actual [" + args[mismatch] + "]"
+                    : "length " + args.Length + " versus expected " + expected.Length
+                        + "; argv was " + Show(args));
         }
 
         /// <summary>
@@ -759,17 +827,17 @@ namespace SnipVid.Tests
         /// <c>amix=inputs=2:duration=longest</c> the work order sketched: measured
         /// 2026-11-16 against ffmpeg, a complex filtergraph does not auto-connect
         /// unlabelled inputs, and the bare form failed at spawn with
-        /// <c>Error opening output files: Invalid argument</c>. The pipe is input 1
-        /// and dshow input 2, so those are the pads. Exactly one audio map is the
-        /// other half: a second `-map 1:a` or `-map 2:a` would write two audio
-        /// tracks, which is not a mix.
+        /// <c>Error opening output files: Invalid argument</c>. The loopback pipe is
+        /// input 1 and the microphone pipe is input 2, so those are the pads. Exactly
+        /// one audio map is the other half: a second `-map 1:a` or `-map 2:a` would
+        /// write two audio tracks, which is not a mix.
         /// </remarks>
         public static void TestC3_SystemAndMicMixIntoOneAudioStream()
         {
             const string Pipe = @"\\.\pipe\snipvid-audio-2026-11-16_143002-437-seg-001";
-            const string Device = "Microphone (Realtek(R) Audio)";
+            const string MicPipe = @"\\.\pipe\snipvid-mic-2026-11-16_143002-437-seg-001";
             string[] args = FfmpegArgs.Build(
-                new FfmpegRequest(OutputPath, 0, Region, 60, 19, Device, Pipe));
+                new FfmpegRequest(OutputPath, 0, Region, 60, 19, MicPipe, Pipe));
 
             Harness.Check(
                 "C3 system + mic: -filter_complex names both pads and amix=inputs=2:duration=longest",
@@ -787,13 +855,38 @@ namespace SnipVid.Tests
                 "argv was " + Show(args));
 
             Harness.Check(
-                "C3 system + mic: three inputs - ddagrab, the pipe, then dshow - with the output last",
+                "C3 system + mic: three inputs - ddagrab, the loopback pipe, then the microphone pipe - with the output last",
                 CountToken(args, "-i") == 3
                     && Adjacent(args, "-f", "s16le")
                     && Adjacent(args, "-i", Pipe)
-                    && Adjacent(args, "-i", "audio=" + Device)
+                    && Adjacent(args, "-i", MicPipe)
                     && args[args.Length - 1] == OutputPath,
                 "inputs " + CountToken(args, "-i") + "; argv was " + Show(args));
+
+            int input = Array.IndexOf(args, MicPipe);
+            Harness.Check(
+                "C3 system + mic: the microphone input group is -f s16le -ar 48000 -ac 2 -i <mic pipe>",
+                input > 6
+                    && args[input - 7] == "-f"
+                    && args[input - 6] == "s16le"
+                    && args[input - 5] == "-ar"
+                    && args[input - 4] == "48000"
+                    && args[input - 3] == "-ac"
+                    && args[input - 2] == "2"
+                    && args[input - 1] == "-i",
+                "mic pipe at " + input + "; argv was " + Show(args));
+
+            // Both sources are pipes now, so two s16le inputs is the statement that
+            // neither one silently disappeared from a two-source capture. The dshow
+            // options are gone for good; keeping the absence check catches a
+            // regression that re-adds them to either group.
+            Harness.Check(
+                "C3 system + mic: exactly two raw PCM inputs and no dshow options",
+                CountToken(args, "s16le") == 2
+                    && NoToken(args, "dshow")
+                    && NoToken(args, "-thread_queue_size")
+                    && NoToken(args, "-audio_buffer_size"),
+                "s16le " + CountToken(args, "s16le") + "; argv was " + Show(args));
 
             Harness.Check(
                 "C3 system + mic: -c:a aac -b:a 160k -ar 48000 keeps every segment's audio identical",
@@ -807,6 +900,65 @@ namespace SnipVid.Tests
                 NoToken(args, "-pix_fmt") && NoToken(args, "-vf")
                     && Array.IndexOf(args, "crop") < 0 && NoToken(args, "crop="),
                 "argv was " + Show(args));
+
+            // Whole-array oracle for both sources: two adjacent raw PCM input
+            // groups, then the same encode, mix and muxer tail as a single-source
+            // capture. Transcribed by hand, so a reordered or duplicated group
+            // fails here as well as in the group checks above.
+            string[] expected = new string[]
+            {
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-progress", "pipe:1",
+                "-stats_period", "0.05",
+                "-f", "lavfi",
+                "-i",
+                "ddagrab=output_idx=0:framerate=60:offset_x=100:offset_y=200:video_size=640x450:draw_mouse=1",
+                "-f", "s16le",
+                "-ar", "48000",
+                "-ac", "2",
+                "-i", Pipe,
+                "-f", "s16le",
+                "-ar", "48000",
+                "-ac", "2",
+                "-i", MicPipe,
+                "-c:v", "h264_nvenc",
+                "-preset", "p5",
+                "-tune", "hq",
+                "-cq", "19",
+                "-g", "60",
+                "-fps_mode", "cfr",
+                "-c:a", "aac",
+                "-b:a", "160k",
+                "-ar", "48000",
+                "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest[a]",
+                "-map", "0:v",
+                "-map", "[a]",
+                "-movflags", "+frag_keyframe+empty_moov",
+                "-flush_packets", "1",
+                OutputPath,
+            };
+
+            bool identical = args.Length == expected.Length;
+            int mismatch = -1;
+            for (int i = 0; identical && i < args.Length; i++)
+            {
+                if (args[i] != expected[i])
+                {
+                    identical = false;
+                    mismatch = i;
+                }
+            }
+
+            Harness.Check(
+                "C3 system + mic: argv is two PCM input groups plus the mix, element for element",
+                identical,
+                mismatch >= 0
+                    ? "first difference at index " + mismatch + ": expected ["
+                        + expected[mismatch] + "] actual [" + args[mismatch] + "]"
+                    : "length " + args.Length + " versus expected " + expected.Length
+                        + "; argv was " + Show(args));
         }
 
         /// <summary>
@@ -847,6 +999,40 @@ namespace SnipVid.Tests
                 "C5 the same arguments yield the same name (the name is a function, not a counter)",
                 first == FfmpegArgs.SystemAudioPipeName(Session, "seg-001"),
                 "got '" + FfmpegArgs.SystemAudioPipeName(Session, "seg-001") + "'");
+        }
+
+        /// <summary>
+        /// C5 (microphone): the microphone pipe name is unique per segment and cannot
+        /// collide with the loopback pipe of the same segment.
+        /// </summary>
+        /// <remarks>
+        /// Oracle: the microphone uses its own prefix,
+        /// <c>\\.\pipe\snipvid-mic-</c>, so a capture with both sources has two
+        /// distinct servers. Sharing a name would either connect one writer's PCM to
+        /// the wrong input or fail the second server with ERROR_PIPE_BUSY, and the
+        /// recording would lose that source.
+        /// </remarks>
+        public static void TestC5_MicrophonePipeNameIsUniquePerSegment()
+        {
+            const string Session = "2026-11-16_143002-437";
+            string first = FfmpegArgs.MicrophonePipeName(Session, "seg-001");
+            string second = FfmpegArgs.MicrophonePipeName(Session, "seg-002");
+            string loopback = FfmpegArgs.SystemAudioPipeName(Session, "seg-001");
+
+            Harness.Check(
+                "C5 microphone pipe name follows " + @"\\.\pipe\snipvid-mic-<session>-<segment>",
+                first == @"\\.\pipe\snipvid-mic-" + Session + "-seg-001",
+                "got '" + first + "'");
+
+            Harness.Check(
+                "C5 two segments get different microphone pipe names",
+                first != second,
+                "first '" + first + "', second '" + second + "'");
+
+            Harness.Check(
+                "C5 the microphone pipe cannot collide with the loopback pipe of the same segment",
+                first != loopback,
+                "microphone '" + first + "', loopback '" + loopback + "'");
         }
 
         /// <summary>True when the option is immediately followed by the value.</summary>

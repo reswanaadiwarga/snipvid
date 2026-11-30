@@ -1,5 +1,16 @@
-// LoopbackCapture - what the default render endpoint is playing, fed to ffmpeg
-// through a named pipe (DESIGN.md section 5d).
+// LoopbackCapture - a WASAPI endpoint's PCM, fed to ffmpeg through a named pipe
+// (DESIGN.md section 5d). One class, two capture kinds: the default render
+// endpoint's mix (loopback, the original use) and a named capture endpoint (the
+// microphone). The mechanics are identical - shared-mode client, auto-convert to
+// 48 kHz s16 stereo, gate, silence padding, pipe writer - and only endpoint
+// resolution and the LOOPBACK flag differ.
+//
+// WHY a microphone pipe rather than ffmpeg's dshow input: the on-board capture
+// device returns ~500 ms packets, which block ffmpeg's input loop and starve
+// ddagrab; -fps_mode cfr then fills the gaps with duplicate frames (measured:
+// 138 duplicated frames in 40 s with dshow, 0 with the mic off). The same
+// endpoint through WASAPI produced 10 ms packets, so it is captured here and
+// arrives at ffmpeg as a second PCM pipe, in the same format as the loopback.
 //
 // WHY WASAPI loopback and not Stereo Mix: Stereo Mix is a capture device owned by
 // the on-board audio driver, and this machine's default output is a USB DAC, so a
@@ -74,8 +85,9 @@ using System.Threading;
 namespace SnipVid
 {
     /// <summary>
-    /// Records the default render endpoint's mix (WASAPI loopback) into a named
-    /// pipe as 48 kHz, 16-bit, stereo PCM, for ffmpeg's raw input.
+    /// Records one WASAPI endpoint into a named pipe as 48 kHz, 16-bit, stereo
+    /// PCM, for ffmpeg's raw input: the default render endpoint's mix (loopback)
+    /// or a capture endpoint (microphone).
     /// </summary>
     /// <remarks>
     /// Total: every method returns a value or a log line; nothing here throws at the
@@ -150,8 +162,21 @@ namespace SnipVid
         /// <summary>EDataFlow.eRender: playback endpoints only.</summary>
         private const int RenderFlow = 0;
 
+        /// <summary>EDataFlow.eCapture: capture endpoints only.</summary>
+        private const int CaptureFlow = 1;
+
         /// <summary>ERole.eConsole: the endpoint the user hears as "the" output device.</summary>
         private const int ConsoleRole = 0;
+
+        /// <summary>
+        /// ERole.eCommunications: the role Windows itself calls "the microphone",
+        /// matching <see cref="AudioDevices.DefaultCaptureName"/> so the fallback
+        /// endpoint is the same one the app's mic resolution uses.
+        /// </summary>
+        private const int CommunicationsRole = 2;
+
+        /// <summary>DEVICE_STATE_ACTIVE: only endpoints Windows will actually capture from.</summary>
+        private const int DeviceStateActive = 0x1;
 
         /// <summary>STGM_READ: the property store is only read.</summary>
         private const int ReadOnlyStore = 0;
@@ -177,8 +202,33 @@ namespace SnipVid
         private static readonly Guid AudioCaptureClientId =
             new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
 
+        /// <summary>
+        /// Which endpoint this capture reads. The two kinds share every mechanic
+        /// except endpoint resolution and the LOOPBACK flag.
+        /// </summary>
+        private enum CaptureKind
+        {
+            /// <summary>The default render endpoint's mix, opened with AUDCLNT_STREAMFLAGS_LOOPBACK.</summary>
+            RenderLoopback,
+
+            /// <summary>A capture endpoint chosen by friendly name (microphone); no LOOPBACK flag.</summary>
+            Microphone
+        }
+
         /// <summary>Full argv path of the pipe, for the log line.</summary>
         private readonly string _pipePath;
+
+        /// <summary>Which endpoint this instance reads.</summary>
+        private readonly CaptureKind _kind;
+
+        /// <summary>Log noun for this kind: "loopback" or "microphone".</summary>
+        private readonly string _noun;
+
+        /// <summary>
+        /// Friendly name requested for a microphone capture; null or empty means
+        /// "use the default capture endpoint". Unused for loopback.
+        /// </summary>
+        private readonly string _requestedDeviceName;
 
         /// <summary>The created server; ffmpeg connects to it as a client.</summary>
         private readonly NamedPipeServerStream _pipe;
@@ -215,7 +265,7 @@ namespace SnipVid
         /// </remarks>
         private volatile bool _gateOpen;
 
-        /// <summary>Real loopback frames discarded while the gate was closed.</summary>
+        /// <summary>Real captured frames discarded while the gate was closed.</summary>
         private long _discardedFrames;
 
         /// <summary>Frames of real PCM written to the pipe; written only by the writer thread.</summary>
@@ -243,7 +293,8 @@ namespace SnipVid
         private Stopwatch _clock;
 
         /// <summary>
-        /// Creates the named pipe server for one segment. Call before spawning ffmpeg.
+        /// Creates the named pipe server for one loopback segment. Call before
+        /// spawning ffmpeg.
         /// </summary>
         /// <param name="pipePath">
         /// Full path from <see cref="SnipVid.Logic.FfmpegArgs.SystemAudioPipeName"/>,
@@ -267,6 +318,49 @@ namespace SnipVid
         /// </remarks>
         internal static LoopbackCapture Create(string pipePath, Action<string> log, out string error)
         {
+            return Create(pipePath, CaptureKind.RenderLoopback, null, log, out error);
+        }
+
+        /// <summary>
+        /// Creates the named pipe server for one microphone segment. Call before
+        /// spawning ffmpeg.
+        /// </summary>
+        /// <param name="pipePath">
+        /// Full path from <see cref="SnipVid.Logic.FfmpegArgs.MicrophonePipeName"/>,
+        /// for example <c>\\.\pipe\snipvid-mic-&lt;session&gt;-&lt;segment&gt;</c>.
+        /// </param>
+        /// <param name="deviceName">
+        /// Friendly name of the capture endpoint, matched exactly against the active
+        /// capture endpoints; null or empty uses the default capture endpoint, and a
+        /// name no active endpoint carries falls back to it with one log line.
+        /// </param>
+        /// <param name="log">Sink for one line per transition or failure; may be null.</param>
+        /// <param name="error">Null on success; otherwise one human-readable reason.</param>
+        /// <returns>
+        /// A capture whose pipe exists and is ready for ffmpeg to open, or null when
+        /// the pipe could not be created.
+        /// </returns>
+        /// <remarks>
+        /// Side effects: creates a kernel pipe server object. Same uniqueness rule as
+        /// <see cref="Create"/>. Never throws.
+        /// </remarks>
+        internal static LoopbackCapture CreateMicrophone(
+            string pipePath, string deviceName, Action<string> log, out string error)
+        {
+            return Create(pipePath, CaptureKind.Microphone, deviceName, log, out error);
+        }
+
+        /// <summary>Validates the path and creates the server both factories share.</summary>
+        /// <param name="pipePath">Full argv path; must start with <c>\\.\pipe\</c>.</param>
+        /// <param name="kind">Endpoint kind the instance will open.</param>
+        /// <param name="deviceName">Requested capture endpoint name; ignored for loopback.</param>
+        /// <param name="log">Log sink; may be null.</param>
+        /// <param name="error">Null on success; the reason otherwise.</param>
+        /// <returns>The capture, or null when the pipe could not be created.</returns>
+        /// <remarks>Side effects: creates a kernel pipe server object. Never throws.</remarks>
+        private static LoopbackCapture Create(
+            string pipePath, CaptureKind kind, string deviceName, Action<string> log, out string error)
+        {
             error = null;
             if (string.IsNullOrEmpty(pipePath))
             {
@@ -288,27 +382,33 @@ namespace SnipVid
                     1,
                     PipeTransmissionMode.Byte,
                     PipeOptions.None);
-                return new LoopbackCapture(pipePath, pipe, log);
+                return new LoopbackCapture(pipePath, pipe, kind, deviceName, log);
             }
             catch (Exception ex)
             {
                 // Deliberately broad: a pipe failure must be a log line and a plain
-                // "no system audio for this segment", never an exception escaping
-                // into the capture path.
+                // "no audio for this segment", never an exception escaping into the
+                // capture path.
                 error = ex.GetType().Name + ": " + ex.Message;
                 return null;
             }
         }
 
-        /// <summary>Stores the created pipe; use <see cref="Create"/>.</summary>
+        /// <summary>Stores the created pipe; use <see cref="Create"/> or <see cref="CreateMicrophone"/>.</summary>
         /// <param name="pipePath">Full argv path, for logging.</param>
         /// <param name="pipe">The created server; ownership passes here.</param>
+        /// <param name="kind">Endpoint kind; fixes the noun every log line uses.</param>
+        /// <param name="deviceName">Requested capture endpoint name; unused for loopback.</param>
         /// <param name="log">Log sink; may be null.</param>
         /// <remarks>Side effects: none beyond field assignment.</remarks>
-        private LoopbackCapture(string pipePath, NamedPipeServerStream pipe, Action<string> log)
+        private LoopbackCapture(
+            string pipePath, NamedPipeServerStream pipe, CaptureKind kind, string deviceName, Action<string> log)
         {
             _pipePath = pipePath;
             _pipe = pipe;
+            _kind = kind;
+            _requestedDeviceName = deviceName;
+            _noun = kind == CaptureKind.Microphone ? "microphone" : "loopback";
             _log = log ?? delegate(string unused) { };
         }
 
@@ -324,7 +424,7 @@ namespace SnipVid
             get { return Interlocked.Read(ref _capturedFrames); }
         }
 
-        /// <summary>Real loopback frames discarded while the gate was closed.</summary>
+        /// <summary>Real captured frames discarded while the gate was closed.</summary>
         internal long DiscardedFrames
         {
             get { return Interlocked.Read(ref _discardedFrames); }
@@ -338,7 +438,7 @@ namespace SnipVid
 
         /// <summary>
         /// Starts the writer thread: wait for ffmpeg to open the pipe, open the
-        /// loopback client, then stream PCM.
+        /// endpoint client, then stream PCM.
         /// </summary>
         /// <remarks>
         /// Side effects: starts one background thread. Returns immediately; the
@@ -364,7 +464,7 @@ namespace SnipVid
 
             Thread thread = new Thread(Run);
             thread.IsBackground = true;
-            thread.Name = "SnipVid loopback";
+            thread.Name = "SnipVid " + _noun;
             _writer = thread;
             thread.Start();
         }
@@ -428,7 +528,7 @@ namespace SnipVid
                 {
                     if (!thread.Join(WriterJoinMs))
                     {
-                        _log("audio: loopback writer did not end within "
+                        _log("audio: " + _noun + " writer did not end within "
                             + WriterJoinMs.ToString(CultureInfo.InvariantCulture)
                             + " ms; closing the pipe under it");
                     }
@@ -445,11 +545,11 @@ namespace SnipVid
             }
             catch (Exception ex)
             {
-                _log("audio: loopback pipe dispose failed " + ex.GetType().Name + ": " + ex.Message);
+                _log("audio: " + _noun + " pipe dispose failed " + ex.GetType().Name + ": " + ex.Message);
             }
 
             _log(
-                "audio: loopback closed pipe=" + _pipePath
+                "audio: " + _noun + " closed pipe=" + _pipePath
                 + " capturedFrames=" + CapturedFrames.ToString(CultureInfo.InvariantCulture)
                 + " silenceFrames=" + SilenceFrames.ToString(CultureInfo.InvariantCulture)
                 + " device=" + (_deviceName ?? "(none)"));
@@ -516,7 +616,7 @@ namespace SnipVid
             AudioFormat format = null;
             try
             {
-                _log("audio: loopback waiting for the recorder to open " + _pipePath);
+                _log("audio: " + _noun + " waiting for the recorder to open " + _pipePath);
                 System.Threading.Tasks.Task connecting = _pipe.WaitForConnectionAsync();
                 try
                 {
@@ -527,23 +627,23 @@ namespace SnipVid
                 }
                 catch (AggregateException ex)
                 {
-                    _log("audio: loopback connect failed: " + ex.GetBaseException().Message);
+                    _log("audio: " + _noun + " connect failed: " + ex.GetBaseException().Message);
                     return;
                 }
                 if (!_pipe.IsConnected)
                 {
-                    _log("audio: loopback stopped before ffmpeg connected; no PCM was written");
+                    _log("audio: " + _noun + " stopped before ffmpeg connected; no PCM was written");
                     return;
                 }
-                _log("audio: loopback connected pipe=" + _pipePath);
+                _log("audio: " + _noun + " connected pipe=" + _pipePath);
 
                 string detail;
-                if (!TryOpenDefaultRender(out client, out capture, out format, out detail))
+                if (!TryOpenEndpoint(out client, out capture, out format, out detail))
                 {
                     // A failed capture is not a failed recording: the pipe stays
                     // open and carries silence until the segment ends, so ffmpeg's
                     // timeline is the same as a successful one.
-                    _log("audio: loopback capture unavailable (" + detail
+                    _log("audio: " + _noun + " capture unavailable (" + detail
                         + "); writing silence for the rest of this segment");
                     client = null;
                     capture = null;
@@ -554,7 +654,7 @@ namespace SnipVid
                     int hr = client.Start();
                     if (hr < 0)
                     {
-                        _log("audio: loopback start failed HRESULT 0x"
+                        _log("audio: " + _noun + " start failed HRESULT 0x"
                             + hr.ToString("X8", CultureInfo.InvariantCulture)
                             + "; writing silence for the rest of this segment");
                         capture = null;
@@ -562,7 +662,7 @@ namespace SnipVid
                     else
                     {
                         _clock = Stopwatch.StartNew();
-                        _log("audio: loopback capturing device=" + _deviceName
+                        _log("audio: " + _noun + " capturing device=" + _deviceName
                             + " format=" + _formatDescription
                             + " -> s16le 48000 2ch");
                     }
@@ -582,7 +682,7 @@ namespace SnipVid
 
                     if (!_gateOpen)
                     {
-                        // Gated. The loopback client is already producing samples,
+                        // Gated. The capture client is already producing samples,
                         // and they are thrown away: ffmpeg needs PCM from the first
                         // moment (or it reports no frame at all), but the audio that
                         // belongs before the first video frame must not reach the
@@ -601,7 +701,7 @@ namespace SnipVid
                         // discarded once; the next packet is the first real sample.
                         DiscardPackets(capture);
                         streaming = true;
-                        _log("audio: loopback gate opened pipe=" + _pipePath
+                        _log("audio: " + _noun + " gate opened pipe=" + _pipePath
                             + " gatedSilenceFrames=" + Interlocked.Read(ref _silenceFrames)
                             + " discardedPreRollFrames=" + Interlocked.Read(ref _discardedFrames)
                             + " at t+" + _clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture) + " ms");
@@ -616,17 +716,17 @@ namespace SnipVid
             }
             catch (IOException ex)
             {
-                _log("audio: loopback pipe closed (" + ex.Message + "); writer stopped");
+                _log("audio: " + _noun + " pipe closed (" + ex.Message + "); writer stopped");
             }
             catch (ObjectDisposedException)
             {
-                _log("audio: loopback pipe was disposed; writer stopped");
+                _log("audio: " + _noun + " pipe was disposed; writer stopped");
             }
             catch (Exception ex)
             {
                 // Deliberately broad: the thread must die quietly, because by the
                 // time it runs the capture has already been handed to ffmpeg.
-                _log("audio: loopback writer failed " + ex.GetType().Name + ": " + ex.Message);
+                _log("audio: " + _noun + " writer failed " + ex.GetType().Name + ": " + ex.Message);
             }
             finally
             {
@@ -647,7 +747,7 @@ namespace SnipVid
         }
 
         /// <summary>
-        /// Writes silence until the emitted stream covers the loopback clock.
+        /// Writes silence until the emitted stream covers the audio clock.
         /// </summary>
         /// <remarks>
         /// Side effects: writes the pipe, increments the silence counter. Paced by the
@@ -674,7 +774,7 @@ namespace SnipVid
         }
 
         /// <summary>
-        /// Consumes every queued loopback packet without writing it.
+        /// Consumes every queued packet without writing it.
         /// </summary>
         /// <param name="capture">The capture client.</param>
         /// <remarks>
@@ -693,7 +793,7 @@ namespace SnipVid
                 int hr = capture.GetNextPacketSize(out packetFrames);
                 if (hr < 0)
                 {
-                    _log("audio: loopback GetNextPacketSize failed HRESULT 0x"
+                    _log("audio: " + _noun + " GetNextPacketSize failed HRESULT 0x"
                         + hr.ToString("X8", CultureInfo.InvariantCulture)
                         + "; finishing this segment with silence");
                     _stopRequested = true;
@@ -712,7 +812,7 @@ namespace SnipVid
                 hr = capture.GetBuffer(out data, out frames, out flags, out devicePosition, out qpcPosition);
                 if (hr < 0)
                 {
-                    _log("audio: loopback GetBuffer failed HRESULT 0x"
+                    _log("audio: " + _noun + " GetBuffer failed HRESULT 0x"
                         + hr.ToString("X8", CultureInfo.InvariantCulture)
                         + "; finishing this segment with silence");
                     _stopRequested = true;
@@ -731,7 +831,7 @@ namespace SnipVid
         }
 
         /// <summary>
-        /// Copies every queued loopback packet to the pipe.
+        /// Copies every queued packet to the pipe.
         /// </summary>
         /// <param name="capture">The capture client.</param>
         /// <param name="format">The format the client was initialised with.</param>
@@ -751,7 +851,7 @@ namespace SnipVid
                 int hr = capture.GetNextPacketSize(out packetFrames);
                 if (hr < 0)
                 {
-                    _log("audio: loopback GetNextPacketSize failed HRESULT 0x"
+                    _log("audio: " + _noun + " GetNextPacketSize failed HRESULT 0x"
                         + hr.ToString("X8", CultureInfo.InvariantCulture)
                         + "; finishing this segment with silence");
                     _stopRequested = true;
@@ -770,7 +870,7 @@ namespace SnipVid
                 hr = capture.GetBuffer(out data, out frames, out flags, out devicePosition, out qpcPosition);
                 if (hr < 0)
                 {
-                    _log("audio: loopback GetBuffer failed HRESULT 0x"
+                    _log("audio: " + _noun + " GetBuffer failed HRESULT 0x"
                         + hr.ToString("X8", CultureInfo.InvariantCulture)
                         + "; finishing this segment with silence");
                     _stopRequested = true;
@@ -881,7 +981,8 @@ namespace SnipVid
         }
 
         /// <summary>
-        /// Resolves the default render endpoint and activates a loopback client on it.
+        /// Resolves this instance's endpoint and activates a client on it: the
+        /// default render endpoint with LOOPBACK, or a capture endpoint without it.
         /// </summary>
         /// <param name="client">Receives the started-able audio client.</param>
         /// <param name="capture">Receives the capture client from that audio client.</param>
@@ -895,8 +996,14 @@ namespace SnipVid
         /// because ffmpeg is told 48 kHz, and accepting any other rate would produce
         /// audio whose duration does not match the video. A refused format is a
         /// silent segment, not a desynchronised one.
+        ///
+        /// The microphone endpoint is matched by exact ordinal friendly name over the
+        /// active capture endpoints; no match falls back to the default capture
+        /// endpoint with one log line. Substring matching is deliberately avoided:
+        /// this machine has both "Stereo Mix (Realtek(R) Audio)" and "Microphone
+        /// (Realtek(R) Audio)", and a fuzzy match would pick the wrong one.
         /// </remarks>
-        private bool TryOpenDefaultRender(
+        private bool TryOpenEndpoint(
             out IAudioClient client, out IAudioCaptureClient capture, out AudioFormat format, out string detail)
         {
             client = null;
@@ -906,7 +1013,10 @@ namespace SnipVid
             IMMDevice device = null;
             try
             {
-                if (!TryDefaultRenderDevice(out device, out detail))
+                bool opened = _kind == CaptureKind.Microphone
+                    ? TryCaptureDevice(_requestedDeviceName, out device, out detail)
+                    : TryDefaultRenderDevice(out device, out detail);
+                if (!opened)
                 {
                     return false;
                 }
@@ -934,13 +1044,17 @@ namespace SnipVid
                     Marshal.Release(instance);
                 }
 
-                int flags = StreamFlagsLoopback | StreamFlagsAutoConvert | StreamFlagsSrcDefaultQuality;
+                int flags = StreamFlagsAutoConvert | StreamFlagsSrcDefaultQuality;
+                if (_kind == CaptureKind.RenderLoopback)
+                {
+                    flags |= StreamFlagsLoopback;
+                }
                 AudioFormat accepted;
                 hr = InitializeShared(audioClient, flags, BufferDurationHns, 48000, 2, 16, false, out accepted);
                 if (hr < 0)
                 {
-                    // Some drivers reject a non-zero duration for loopback; the
-                    // periodicity stays 0 (shared mode) either way.
+                    // Some drivers reject a non-zero duration; the periodicity stays
+                    // 0 (shared mode) either way.
                     hr = InitializeShared(audioClient, flags, 0L, 48000, 2, 16, false, out accepted);
                 }
                 if (hr < 0)
@@ -954,7 +1068,7 @@ namespace SnipVid
                     {
                         detail = "IAudioClient.GetMixFormat failed (HRESULT 0x"
                             + mixResult.ToString("X8", CultureInfo.InvariantCulture)
-                            + "); no system audio for this segment";
+                            + "); no " + _noun + " audio for this segment";
                         Release(audioClient);
                         return false;
                     }
@@ -965,7 +1079,7 @@ namespace SnipVid
                         if (mix == null)
                         {
                             detail = "the endpoint mix format is not 48000 Hz"
-                                + " and 48000 Hz was refused; no system audio for this segment";
+                                + " and 48000 Hz was refused; no " + _noun + " audio for this segment";
                             Release(audioClient);
                             return false;
                         }
@@ -1121,6 +1235,110 @@ namespace SnipVid
             }
             finally
             {
+                Release(enumerator);
+            }
+        }
+
+        /// <summary>
+        /// Finds the requested active capture endpoint, else the default one.
+        /// </summary>
+        /// <param name="requestedName">
+        /// Friendly name to match exactly, ordinal; null or empty skips matching.
+        /// </param>
+        /// <param name="device">Receives the endpoint; null on failure.</param>
+        /// <param name="detail">Null on success; the reason otherwise.</param>
+        /// <returns>True when an active capture endpoint was found.</returns>
+        /// <remarks>
+        /// Side effects: creates and releases the enumerator and every rejected
+        /// endpoint, reads their names, and writes one log line when it falls back.
+        /// Never throws. Matching is exact ordinal on purpose: this machine has both
+        /// "Stereo Mix (Realtek(R) Audio)" and "Microphone (Realtek(R) Audio)", so a
+        /// substring or case-insensitive shortcut could silently capture the wrong
+        /// device. Fallback is the default capture endpoint rather than silence,
+        /// because a renamed or unplugged configured device must still record.
+        /// </remarks>
+        private bool TryCaptureDevice(string requestedName, out IMMDevice device, out string detail)
+        {
+            device = null;
+            IMMDeviceEnumerator enumerator = null;
+            IMMDeviceCollection collection = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)new MmDeviceEnumeratorComObject();
+
+                IntPtr collectionPointer;
+                int hr = enumerator.EnumAudioEndpoints(CaptureFlow, DeviceStateActive, out collectionPointer);
+                if (hr < 0 || collectionPointer == IntPtr.Zero)
+                {
+                    detail = "no active capture endpoints (HRESULT 0x"
+                        + hr.ToString("X8", CultureInfo.InvariantCulture) + ")";
+                    return false;
+                }
+
+                try
+                {
+                    collection = (IMMDeviceCollection)Marshal.GetObjectForIUnknown(collectionPointer);
+                }
+                finally
+                {
+                    Marshal.Release(collectionPointer);
+                }
+
+                uint count;
+                hr = collection.GetCount(out count);
+                if (hr < 0)
+                {
+                    detail = "IMMDeviceCollection.GetCount failed (HRESULT 0x"
+                        + hr.ToString("X8", CultureInfo.InvariantCulture) + ")";
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(requestedName))
+                {
+                    for (uint i = 0; i < count; i++)
+                    {
+                        IMMDevice candidate;
+                        if (collection.Item(i, out candidate) < 0 || candidate == null)
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(ReadName(candidate), requestedName, StringComparison.Ordinal))
+                        {
+                            device = candidate;
+                            detail = null;
+                            return true;
+                        }
+                        Release(candidate);
+                    }
+                }
+
+                // No exact match (or no name supplied): use the default capture
+                // endpoint, which is what the microphone's "default" row means. One
+                // log line keeps a name mismatch visible without failing the capture.
+                if (!string.IsNullOrEmpty(requestedName))
+                {
+                    _log("audio: " + _noun + " '" + requestedName
+                        + "' is not an active capture endpoint; using the default capture device");
+                }
+                hr = enumerator.GetDefaultAudioEndpoint(CaptureFlow, CommunicationsRole, out device);
+                if (hr < 0 || device == null)
+                {
+                    detail = "no default capture device (HRESULT 0x"
+                        + hr.ToString("X8", CultureInfo.InvariantCulture) + ")";
+                    return false;
+                }
+                detail = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                Release(collection);
                 Release(enumerator);
             }
         }
@@ -1483,9 +1701,26 @@ namespace SnipVid
 
             int OpenPropertyStore(int access, out IPropertyStore properties);
 
-            int GetId(out string id);
+            /// <summary>
+            /// Returns a CoTaskMem-allocated LPWSTR, NOT a BSTR. Declared as IntPtr so
+            /// the marshaller cannot free it with the wrong allocator; a caller must
+            /// free it with Marshal.FreeCoTaskMem.
+            /// </summary>
+            int GetId(out IntPtr id);
 
             int GetState(out int state);
+        }
+
+        /// <summary>IMMDeviceCollection (0BD7A1BE-7A1A-44DB-8397-CC5392387B5E).</summary>
+        /// <remarks>Methods in vtable order; the enumerator hands one back as IUnknown.</remarks>
+        [ComImport]
+        [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceCollection
+        {
+            int GetCount(out uint count);
+
+            int Item(uint index, out IMMDevice device);
         }
 
         /// <summary>IPropertyStore (886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99).</summary>

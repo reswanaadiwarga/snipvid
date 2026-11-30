@@ -28,25 +28,33 @@
 // detection (the Starting state) waits blind - measured at 800x450: 974 ms at the
 // default cadence versus 810 ms at 0.05.
 //
-// Microphone audio (DESIGN.md section 5d) is one conditional block: a second
-// input (-f dshow -i audio=NAME), the AAC encode and an explicit -map 0:v -map
-// 1:a. The video only path must stay byte-identical when no microphone was
-// resolved - that is C1 of the audio work order, asserted as a whole array,
-// because the capture that already works is the one thing this feature must not
-// disturb. The name is passed through unvalidated: dshow is the only authority on
-// which devices exist, and a bad name fails at spawn with ffmpeg's own message.
+// Microphone audio (DESIGN.md section 5d) is one conditional block and, like
+// system audio, exactly one raw PCM input: -f s16le -ar 48000 -ac 2 -i
+// \\.\pipe\... . The microphone is captured in-process through WASAPI (capture
+// endpoint) and written to its own pipe, so ffmpeg never opens a dshow device.
+// WHY the pipe replaced dshow: the on-board capture device delivers ~500 ms
+// packets, which blocked ffmpeg's input loop and starved ddagrab, and -fps_mode
+// cfr backfilled the gaps with duplicate frames (measured: 138 duplicated frames
+// in 40 s with the dshow mic, 0 with it off). The same endpoint through WASAPI
+// produced 10 ms packets and no starvation, so the audio now reaches ffmpeg at
+// the same cadence as the loopback stream. The video-only path must stay
+// byte-identical when no microphone was resolved - that is C1 of the audio work
+// order, asserted as a whole array, because the capture that already works is the
+// thing this feature must not disturb.
 //
 // System audio (DESIGN.md section 5d) is a second conditional block and always
 // exactly one raw PCM input: -f s16le -ar 48000 -ac 2 -i \\.\pipe\... . The pipe
 // is created before ffmpeg is spawned, so the child's open never races a missing
 // server; the explicit -f s16le is what stops ffmpeg probing a pipe that can
-// neither seek nor be reopened. Three cases, no fourth:
+// neither seek nor be reopened. Both audio sources are pipes carrying the same
+// format, so each input group is spelled identically and only the path differs.
+// Three cases, no fourth:
 //   no audio          -> the validated video-only command line, byte for byte
-//   one source        -> -map 0:v -map 1:a, whether that source is input 1
-//                        (a loopback pipe) or the only other input (dshow)
+//   one source        -> -map 0:v -map 1:a; either pipe is input 1 because it is
+//                        the only input after ddagrab
 //   both sources      -> -filter_complex amix and -map "[a]", one mixed track
-// An absent pipe is null or empty, exactly like an absent microphone, so a caller
-// that resolved nothing cannot produce an input ffmpeg would wait on forever.
+// An absent pipe is null or empty, so a caller that resolved nothing cannot
+// produce an input ffmpeg would wait on forever.
 //
 // No WPF, no P/Invoke, no I/O, no clock: test.ps1 compiles this file without any
 // Windows reference (DESIGN.md section 11).
@@ -90,19 +98,19 @@ namespace SnipVid.Logic
         /// <param name="region">Monitor-relative physical pixels from Geometry.ToPhysical.</param>
         /// <param name="fps">Requested frame rate; 60 or 30 is honoured.</param>
         /// <param name="cq">NVENC constant-quality value, 1-51.</param>
-        /// <param name="microphoneDevice">
-        /// Microphone name for ffmpeg's dshow input, already resolved by the caller;
-        /// null or empty means video only. Not validated here: dshow decides whether
-        /// the name exists, and this type has no way to ask.
+        /// <param name="microphonePipe">
+        /// Full path of the microphone's raw PCM pipe, already created by the
+        /// caller; null or empty means video only. Stored verbatim: this type never
+        /// touches the pipe.
         /// </param>
         /// <remarks>
-        /// Side effects: none. The overload without a device is the video-only
+        /// Side effects: none. The overload without a pipe is the video-only
         /// capture that every existing test and caller describes, so adding audio
         /// could not change that path's meaning.
         /// </remarks>
         public FfmpegRequest(
-            string outputPath, int monitorIndex, PxRect region, int fps, int cq, string microphoneDevice)
-            : this(outputPath, monitorIndex, region, fps, cq, microphoneDevice, null)
+            string outputPath, int monitorIndex, PxRect region, int fps, int cq, string microphonePipe)
+            : this(outputPath, monitorIndex, region, fps, cq, microphonePipe, null)
         {
         }
 
@@ -115,9 +123,9 @@ namespace SnipVid.Logic
         /// <param name="region">Monitor-relative physical pixels from Geometry.ToPhysical.</param>
         /// <param name="fps">Requested frame rate; 60 or 30 is honoured.</param>
         /// <param name="cq">NVENC constant-quality value, 1-51.</param>
-        /// <param name="microphoneDevice">
-        /// Microphone name for ffmpeg's dshow input; null or empty means no
-        /// microphone. Resolved by the caller and stored verbatim.
+        /// <param name="microphonePipe">
+        /// Full path of the microphone's raw PCM pipe; null or empty means no
+        /// microphone. Resolved and created by the caller, stored verbatim.
         /// </param>
         /// <param name="systemAudioPipe">
         /// Full path of the named pipe the loopback writer feeds, for example
@@ -132,8 +140,8 @@ namespace SnipVid.Logic
         /// </remarks>
         public FfmpegRequest(
             string outputPath, int monitorIndex, PxRect region, int fps, int cq,
-            string microphoneDevice, string systemAudioPipe)
-            : this(outputPath, monitorIndex, region, fps, cq, microphoneDevice, systemAudioPipe, null)
+            string microphonePipe, string systemAudioPipe)
+            : this(outputPath, monitorIndex, region, fps, cq, microphonePipe, systemAudioPipe, null)
         {
         }
 
@@ -145,7 +153,7 @@ namespace SnipVid.Logic
         /// <param name="region">Monitor-relative physical pixels from Geometry.ToPhysical.</param>
         /// <param name="fps">Requested frame rate; 60 or 30 is honoured.</param>
         /// <param name="cq">Constant-quality value, 1-51; mapped per encoder.</param>
-        /// <param name="microphoneDevice">Microphone name for dshow; null or empty means none.</param>
+        /// <param name="microphonePipe">Microphone PCM pipe path; null or empty means none.</param>
         /// <param name="systemAudioPipe">Loopback pipe path; null or empty means none.</param>
         /// <param name="encoder">
         /// Encoder profile chosen for this machine; null means
@@ -157,14 +165,14 @@ namespace SnipVid.Logic
         /// </remarks>
         public FfmpegRequest(
             string outputPath, int monitorIndex, PxRect region, int fps, int cq,
-            string microphoneDevice, string systemAudioPipe, EncoderProfile encoder)
+            string microphonePipe, string systemAudioPipe, EncoderProfile encoder)
         {
             OutputPath = outputPath;
             MonitorIndex = monitorIndex;
             Region = region;
             Fps = fps;
             Cq = cq;
-            MicrophoneDevice = microphoneDevice;
+            MicrophonePipe = microphonePipe;
             SystemAudioPipe = systemAudioPipe;
             Encoder = encoder;
         }
@@ -214,15 +222,17 @@ namespace SnipVid.Logic
         public int Cq { get; private set; }
 
         /// <summary>
-        /// Microphone device name for ffmpeg's dshow input; null or empty means no audio.
+        /// Full path of the microphone's raw PCM pipe; null or empty means no
+        /// microphone audio.
         /// </summary>
         /// <remarks>
-        /// Stored verbatim, including a name this machine does not have: dshow is
-        /// the only authority on which devices exist, and a bad name is a spawn
-        /// failure with ffmpeg's own message rather than a parse error. The recorder
-        /// decides when to resolve it; this type only carries the answer.
+        /// Stored verbatim. Like <see cref="SystemAudioPipe"/> it is created by the
+        /// recorder before the spawn, because ffmpeg's open must find a server and
+        /// its first read must find a writer; this type only names it. The path is
+        /// not validated: a path naming no pipe is a spawn failure with ffmpeg's own
+        /// message.
         /// </remarks>
-        public string MicrophoneDevice { get; private set; }
+        public string MicrophonePipe { get; private set; }
 
         /// <summary>
         /// Full path of the loopback pipe for ffmpeg's raw PCM input; null or empty
@@ -233,7 +243,7 @@ namespace SnipVid.Logic
         /// spawn, because ffmpeg's open must find a server and its first read must
         /// find a writer; this type only names it. A path naming no pipe is a spawn
         /// failure with ffmpeg's own message, which is why the caller creates it
-        /// first - the same reason <see cref="MicrophoneDevice"/> is resolved before
+        /// first - the same reason <see cref="MicrophonePipe"/> is created before
         /// the spawn instead of validated here.
         /// </remarks>
         public string SystemAudioPipe { get; private set; }
@@ -334,6 +344,51 @@ namespace SnipVid.Logic
         }
 
         /// <summary>
+        /// Prefix of every microphone pipe this app creates (DESIGN.md section 5d).
+        /// </summary>
+        /// <remarks>
+        /// A separate namespace from <see cref="SystemAudioPipePrefix"/> so a
+        /// capture with both sources has two distinct servers. A shared name would
+        /// either attach one writer's PCM to the wrong input or fail the second
+        /// server with ERROR_PIPE_BUSY.
+        /// </remarks>
+        public const string MicrophonePipePrefix = @"\\.\pipe\snipvid-mic-";
+
+        /// <summary>
+        /// Builds the microphone pipe path for one segment.
+        /// </summary>
+        /// <param name="sessionId">
+        /// Session token, unique per capture; the recorder passes the scratch
+        /// directory name, as for <see cref="SystemAudioPipeName"/>.
+        /// </param>
+        /// <param name="segmentName">Segment token, for example <c>seg-001</c>.</param>
+        /// <returns>
+        /// For example <c>\\.\pipe\snipvid-mic-2026-11-16_143002-437-seg-001</c>.
+        /// </returns>
+        /// <exception cref="ArgumentNullException">
+        /// <paramref name="sessionId"/> or <paramref name="segmentName"/> is null or
+        /// empty: an unnamed pipe would be shared by every capture.
+        /// </exception>
+        /// <remarks>
+        /// Side effects: none. Mirrors <see cref="SystemAudioPipeName"/>, tokens
+        /// passed through unchanged for the same reason: they come from this app's
+        /// own naming, and a silent rewrite would hide a caller that got them wrong.
+        /// </remarks>
+        public static string MicrophonePipeName(string sessionId, string segmentName)
+        {
+            if (string.IsNullOrEmpty(sessionId))
+            {
+                throw new ArgumentNullException("sessionId");
+            }
+            if (string.IsNullOrEmpty(segmentName))
+            {
+                throw new ArgumentNullException("segmentName");
+            }
+
+            return MicrophonePipePrefix + sessionId + "-" + segmentName;
+        }
+
+        /// <summary>
         /// Period in seconds between ffmpeg progress reports on stdout (DESIGN.md section 5a).
         /// </summary>
         /// <remarks>
@@ -353,7 +408,7 @@ namespace SnipVid.Logic
         /// <returns>
         /// Every argument as its own element, in the order of DESIGN.md section 5,
         /// with -progress pipe:1 and -stats_period 0.05 from section 5a, plus the
-        /// audio block of section 5d for whichever of the microphone and the
+        /// audio block of section 5d for whichever of the microphone pipe and the
         /// loopback pipe the request names. The output path is last and appears
         /// once; with no audio source at all the elements are exactly the video-only
         /// command line.
@@ -361,9 +416,8 @@ namespace SnipVid.Logic
         /// <remarks>
         /// Side effects: none. Throws ArgumentNullException for a null request,
         /// because there is no meaningful argument list for "no request"; every
-        /// other value is passed through unvalidated, including a microphone name
-        /// that does not exist on this machine and a pipe path that was never
-        /// created.
+        /// other value is passed through unvalidated, including a pipe path that was
+        /// never created.
         /// </remarks>
         public static string[] Build(FfmpegRequest request)
         {
@@ -400,14 +454,13 @@ namespace SnipVid.Logic
                 input += EncoderProfile.DownloadFilter;
             }
 
-            // Audio is a block, not a mode: with no device every element below is
+            // Audio is a block, not a mode: with no source every element below is
             // skipped and the list is the validated video-only command line, which
-            // C1 asserts as a whole array. Empty is treated like null because an
-            // unresolved name from a caller is "no audio", never "audio=" with
-            // nothing after it (which dshow would read as a malformed device). The
-            // pipe path is treated the same way: an absent path must not become an
-            // input ffmpeg waits on.
-            string microphone = request.MicrophoneDevice;
+            // C1 asserts as a whole array. Empty is treated like null so an
+            // unresolved path from a caller means "no audio", never a bare input with
+            // an empty operand. An absent path must not become an input ffmpeg waits
+            // on.
+            string microphone = request.MicrophonePipe;
             string pipe = request.SystemAudioPipe;
             bool hasMic = !string.IsNullOrEmpty(microphone);
             bool hasSystem = !string.IsNullOrEmpty(pipe);
@@ -449,14 +502,19 @@ namespace SnipVid.Logic
 
             if (hasMic)
             {
-                // The microphone comes after the pipe, so with both sources it is
-                // input 2 while the pipe is input 1. dshow names the device by the
-                // string Windows gives it, spaces and parentheses included
-                // (DESIGN.md section 5d).
+                // The microphone is a second raw PCM pipe, added after the loopback
+                // one so with both sources it is input 2 while the loopback is input
+                // 1 (DESIGN.md section 5d). Same explicit format as the loopback
+                // input, for the same reason: a pipe can neither be probed nor
+                // reopened, and this writer always emits 48 kHz s16 stereo.
                 args.Add("-f");
-                args.Add("dshow");
+                args.Add("s16le");
+                args.Add("-ar");
+                args.Add("48000");
+                args.Add("-ac");
+                args.Add("2");
                 args.Add("-i");
-                args.Add("audio=" + microphone);
+                args.Add(microphone);
             }
 
             // Codec and quality, from the profile. For the default profile this is
@@ -495,11 +553,12 @@ namespace SnipVid.Logic
 
             if (hasMic && hasSystem)
             {
-                // Two live sources, one track: the pipe is input 1 and dshow is
-                // input 2, so the two pads are named explicitly. duration=longest
-                // keeps the mix alive for the whole segment even if one source stops
-                // early. -map "[a]" is the mixed output, so the file still has
-                // exactly one audio stream - which is what the -c copy join needs.
+                // Two live sources, one track: the loopback pipe is input 1 and the
+                // microphone pipe is input 2, so the two pads are named explicitly.
+                // duration=longest keeps the mix alive for the whole segment even if
+                // one source stops early. -map "[a]" is the mixed output, so the
+                // file still has exactly one audio stream - which is what the -c
+                // copy join needs.
                 //
                 // WHY the pads are labelled: a bare "amix=inputs=2" in
                 // -filter_complex was measured to fail at spawn with
@@ -515,11 +574,12 @@ namespace SnipVid.Logic
             }
             else if (hasMic || hasSystem)
             {
-                // One audio source is input 1 in both cases: the pipe is added
-                // first, and a microphone without system audio is the only other
-                // input. Explicit because two inputs make automatic stream
-                // selection ambiguous: this says video comes from input 0 and audio
-                // from input 1, which is also the stream order the file then has.
+                // One audio source is input 1 in both cases: the loopback pipe is
+                // added first, and a microphone pipe without system audio is the
+                // only other input. Explicit because two inputs make automatic
+                // stream selection ambiguous: this says video comes from input 0 and
+                // audio from input 1, which is also the stream order the file then
+                // has.
                 args.Add("-map");
                 args.Add("0:v");
                 args.Add("-map");

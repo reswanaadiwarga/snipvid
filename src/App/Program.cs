@@ -379,7 +379,7 @@ namespace SnipVid
                     WarmEncoderCache(config, _monitors);
 
                     // The capture-device list is startup evidence: it is what lets
-                    // a user see which microphone ffmpeg will be offered. The
+                    // a user see which microphone a recording can use. The
                     // default is deliberately NOT resolved here - it is resolved
                     // when the overlay opens (for the tooltip) and again when a
                     // recording starts (so a device change in between is honoured).
@@ -769,7 +769,8 @@ namespace SnipVid
         /// microphone must never abort a recording, so this path degrades to the
         /// default and then to silence, never to a refusal. If the enumeration itself
         /// fails there is no way to know whether the device is present, so the
-        /// configured name is passed through and dshow gets the final say.
+        /// configured name is passed through and the capture layer gets the final
+        /// say: it exact-matches the name and falls back to the default endpoint.
         /// </remarks>
         private static string MicDeviceForCapture()
         {
@@ -800,8 +801,9 @@ namespace SnipVid
         /// <param name="name">Configured device name; may be null.</param>
         /// <returns>True when one entry names the same endpoint.</returns>
         /// <remarks>
-        /// Side effects: none. Case-insensitive because dshow matches device names
-        /// that way and a hand-edited file may use different capitalisation.
+        /// Side effects: none. Case-insensitive here because this is the friendly
+        /// pre-check used to pick the default early; the capture layer repeats the
+        /// decision with the exact ordinal match that actually selects the endpoint.
         /// </remarks>
         private static bool ContainsDevice(List<string> devices, string name)
         {
@@ -894,9 +896,9 @@ namespace SnipVid
         /// setting the file does not hold.
         ///
         /// The value is written verbatim. A device name is not validated here for the
-        /// same reason <c>ffmpeg_path</c> is not: only Windows' enumeration and dshow
-        /// can say whether a device exists, and the spawn path already falls back to
-        /// the default when it does not.
+        /// same reason <c>ffmpeg_path</c> is not: only Windows' enumeration and the
+        /// capture layer can say whether a device exists, and the spawn path already
+        /// falls back to the default when it does not.
         /// </remarks>
         private static void OnMicChosen(string value)
         {
@@ -1546,6 +1548,28 @@ namespace SnipVid
         /// <summary>The current segment's pipe path, for the argv and the log.</summary>
         private string _audioPipe;
 
+        /// <summary>
+        /// The current segment's microphone writer and pipe, or null when this
+        /// segment records no microphone.
+        /// </summary>
+        /// <remarks>
+        /// Created and started only when <see cref="_micDevice"/> is non-null, i.e.
+        /// when Begin resolved a microphone. Mirrors <see cref="_loopback"/>: same
+        /// class, same gate, same silence padding, same keep-open rule.
+        /// </remarks>
+        private LoopbackCapture _micCapture;
+
+        /// <summary>
+        /// True once the current segment's microphone writer was started. It starts
+        /// with the segment (see <see cref="SpawnSegment"/>), for the same reason as
+        /// the loopback writer; one that was never started is disposed without
+        /// draining.
+        /// </summary>
+        private bool _micStarted;
+
+        /// <summary>The current segment's microphone pipe path, for the argv and the log.</summary>
+        private string _micPipe;
+
         /// <summary>The current segment's path inside the scratch directory.</summary>
         private string _segmentPath;
 
@@ -1827,10 +1851,59 @@ namespace SnipVid
                 AppLog.Line("segment: system audio pipe=" + pipePath);
             }
 
+            // Microphone audio (DESIGN.md section 5d) is prepared the same way and
+            // for the same reason: its pipe must exist before the spawn, and the
+            // name carries the session and segment so it cannot collide with the
+            // loopback pipe or with a previous segment's writer. Only a selected
+            // microphone gets a pipe; mic off leaves the argv byte-identical to the
+            // validated video-only command.
+            string micPipePath = null;
+            LoopbackCapture microphone = null;
+            if (!string.IsNullOrEmpty(_micDevice))
+            {
+                micPipePath = FfmpegArgs.MicrophonePipeName(
+                    Path.GetFileName(session.ScratchDir), Path.GetFileNameWithoutExtension(segmentPath));
+                string micError;
+                microphone = LoopbackCapture.CreateMicrophone(
+                    micPipePath, _micDevice, AppLog.Line, out micError);
+                if (microphone == null)
+                {
+                    // Same rule as the loopback pipe: no segment may have a stream
+                    // layout its siblings do not, because the join is -c copy. The
+                    // loopback writer has not been started yet, so it is disposed
+                    // without draining.
+                    if (loopback != null)
+                    {
+                        loopback.Stop();
+                        loopback.Dispose();
+                    }
+                    AppLog.Line("segment: microphone pipe failed: " + micError);
+                    Inform("Microphone could not start: " + micError);
+                    if (first)
+                    {
+                        session.DiscardScratch();
+                        _session = null;
+                        _state = CaptureState.Idle;
+                        AppLog.Line("record: idle");
+                    }
+                    else
+                    {
+                        _state = CaptureState.Paused;
+                        if (_pill != null)
+                        {
+                            _pill.SetPaused(true);
+                        }
+                        AppLog.Line("resume: failed (microphone pipe), state=Paused (earlier segments kept)");
+                    }
+                    return;
+                }
+                AppLog.Line("segment: microphone pipe=" + micPipePath);
+            }
+
             int cq = _quality == null ? _config.Quality : _quality();
             int fps = _fps == null ? _config.Fps : _fps();
             FfmpegRequest request = new FfmpegRequest(
-                segmentPath, _monitor.Index, _region, fps, cq, _micDevice, pipePath, _encoder);
+                segmentPath, _monitor.Index, _region, fps, cq, micPipePath, pipePath, _encoder);
             string[] arguments = FfmpegArgs.Build(request);
 
             AppLog.Line("segment: encoder=" + (_encoder == null ? "nvenc" : _encoder.Id));
@@ -1851,6 +1924,11 @@ namespace SnipVid
                     // there is nothing to keep open.
                     loopback.Stop();
                     loopback.Dispose();
+                }
+                if (microphone != null)
+                {
+                    microphone.Stop();
+                    microphone.Dispose();
                 }
                 AppLog.Line("segment: spawn failed: " + startError);
                 Inform("Recording could not start: " + startError);
@@ -1884,6 +1962,9 @@ namespace SnipVid
             _loopback = loopback;
             _loopbackStarted = false;
             _audioPipe = pipePath;
+            _micCapture = microphone;
+            _micStarted = false;
+            _micPipe = micPipePath;
             _exitRequested = false;
             _state = CaptureState.Starting;
 
@@ -1904,6 +1985,18 @@ namespace SnipVid
                     "audio: loopback writer started with the segment at t+"
                     + _spawnMs.ToString(CultureInfo.InvariantCulture) + " ms (gate closed)");
             }
+
+            if (microphone != null)
+            {
+                // Same start point and the same gate rule as the loopback writer; both
+                // pipes must carry PCM from the spawn or ffmpeg reports no frame at
+                // all, and both discard their pre-roll once the gate opens.
+                microphone.Start();
+                _micStarted = true;
+                AppLog.Line(
+                    "audio: microphone writer started with the segment at t+"
+                    + _spawnMs.ToString(CultureInfo.InvariantCulture) + " ms (gate closed)");
+            }
             AppLog.Line(
                 "segment: spawned pid=" + recorder.ProcessId.ToString(CultureInfo.InvariantCulture)
                 + " path=" + segmentPath
@@ -1912,6 +2005,7 @@ namespace SnipVid
                 + " video_size=" + _region.W.ToString(CultureInfo.InvariantCulture)
                 + "x" + _region.H.ToString(CultureInfo.InvariantCulture)
                 + " pipe=" + (pipePath ?? "(none)")
+                + " micPipe=" + (micPipePath ?? "(none)")
                 + " state=Starting t+" + _spawnMs.ToString(CultureInfo.InvariantCulture) + " ms");
         }
 
@@ -1999,14 +2093,14 @@ namespace SnipVid
             // Before the child is asked to end: capture stops now, but the pipe stays
             // open with silence until the trailer is written and ffmpeg exits, or the
             // child would see EOF and end the segment on its own terms.
-            StopLoopback("pause");
+            StopAudio("pause");
 
             RecorderStop outcome = recorder.Stop();
             LogRecorderStop(recorder, outcome);
             AddCurrentSegment(recorder, outcome);
 
             recorder.Dispose();
-            DisposeLoopback();
+            DisposeAudio();
             _recorder = null;
             _segmentPath = null;
             _state = CaptureState.Paused;
@@ -2106,7 +2200,7 @@ namespace SnipVid
 
             if (recorder != null)
             {
-                StopLoopback("stop");
+                StopAudio("stop");
 
                 RecorderStop outcome = recorder.Stop();
                 LogRecorderStop(recorder, outcome);
@@ -2126,7 +2220,7 @@ namespace SnipVid
                 }
 
                 recorder.Dispose();
-                DisposeLoopback();
+                DisposeAudio();
                 _recorder = null;
                 _segmentPath = null;
             }
@@ -2402,79 +2496,120 @@ namespace SnipVid
         ///
         /// The fallback branch opens the gate too: a slow progress line must not cost
         /// the recording its sound for the whole segment. No-op when the segment has
-        /// no loopback.
+        /// no audio writer.
         /// </remarks>
         private void OpenAudioGate(bool hasFrame, long firstFrameMs)
         {
             LoopbackCapture loopback = _loopback;
-            if (loopback == null)
+            LoopbackCapture microphone = _micCapture;
+            if (loopback == null && microphone == null)
             {
                 return;
             }
-
-            loopback.OpenGate();
 
             long nowMs = _clock.ElapsedMilliseconds;
             long frameMs = hasFrame && firstFrameMs >= 0 ? _spawnMs + firstFrameMs : nowMs;
-            AppLog.Line(
-                "audio: loopback gate opened by the recorder pipe=" + _audioPipe
-                + " spawnToFrame " + (frameMs - _spawnMs).ToString(CultureInfo.InvariantCulture) + " ms"
-                + (hasFrame ? " (first frame)" : " (no first frame line; 2 s fallback)")
-                + " gatedSilenceFrames=" + loopback.SilenceFrames.ToString(CultureInfo.InvariantCulture)
-                + " discardedPreRollFrames=" + loopback.DiscardedFrames.ToString(CultureInfo.InvariantCulture)
-                + " device=" + (loopback.DeviceName ?? "(not open yet)"));
+            if (loopback != null)
+            {
+                loopback.OpenGate();
+                AppLog.Line(
+                    "audio: loopback gate opened by the recorder pipe=" + _audioPipe
+                    + " spawnToFrame " + (frameMs - _spawnMs).ToString(CultureInfo.InvariantCulture) + " ms"
+                    + (hasFrame ? " (first frame)" : " (no first frame line; 2 s fallback)")
+                    + " gatedSilenceFrames=" + loopback.SilenceFrames.ToString(CultureInfo.InvariantCulture)
+                    + " discardedPreRollFrames=" + loopback.DiscardedFrames.ToString(CultureInfo.InvariantCulture)
+                    + " device=" + (loopback.DeviceName ?? "(not open yet)"));
+            }
+
+            if (microphone != null)
+            {
+                // Same event, same rule: the microphone's pre-roll is discarded too,
+                // so its first real sample lines up with the loopback's and neither
+                // source drifts against the video.
+                microphone.OpenGate();
+                AppLog.Line(
+                    "audio: microphone gate opened by the recorder pipe=" + _micPipe
+                    + " spawnToFrame " + (frameMs - _spawnMs).ToString(CultureInfo.InvariantCulture) + " ms"
+                    + (hasFrame ? " (first frame)" : " (no first frame line; 2 s fallback)")
+                    + " gatedSilenceFrames=" + microphone.SilenceFrames.ToString(CultureInfo.InvariantCulture)
+                    + " discardedPreRollFrames=" + microphone.DiscardedFrames.ToString(CultureInfo.InvariantCulture)
+                    + " device=" + (microphone.DeviceName ?? "(not open yet)"));
+            }
         }
 
         /// <summary>
-        /// Stops this segment's capture and keeps its pipe open with silence.
+        /// Stops this segment's audio capture and keeps both pipes open with silence.
         /// </summary>
         /// <param name="reason">Short reason for the log: "pause", "stop".</param>
         /// <remarks>
-        /// Side effects: signals the writer (which switches to silence and keeps the
-        /// pipe alive until ffmpeg exits) and writes one log line. A loopback that
-        /// never started is disposed here instead: no child has attached to its pipe
-        /// yet, so there is nothing to keep open and closing it releases an ffmpeg
-        /// still waiting for its first PCM. Never throws.
+        /// Side effects: signals each writer (which switches to silence and keeps its
+        /// pipe alive until ffmpeg exits) and writes one log line per source. A writer
+        /// that never started is disposed here instead: no child has attached to its
+        /// pipe yet, so there is nothing to keep open and closing it would release an
+        /// ffmpeg still waiting for its first PCM. Never throws. No-op when the
+        /// segment has no audio writers.
         /// </remarks>
-        private void StopLoopback(string reason)
+        private void StopAudio(string reason)
         {
             LoopbackCapture loopback = _loopback;
-            if (loopback == null)
+            LoopbackCapture microphone = _micCapture;
+            if (loopback == null && microphone == null)
             {
                 return;
             }
 
-            loopback.Stop();
-            AppLog.Line(
-                "audio: loopback stop requested reason=" + reason
-                + " started=" + (_loopbackStarted ? "true" : "false")
-                + " capturedFrames=" + loopback.CapturedFrames.ToString(CultureInfo.InvariantCulture)
-                + " silenceFrames=" + loopback.SilenceFrames.ToString(CultureInfo.InvariantCulture));
-
-            if (!_loopbackStarted)
+            if (loopback != null)
             {
-                DisposeLoopback();
+                loopback.Stop();
+                AppLog.Line(
+                    "audio: loopback stop requested reason=" + reason
+                    + " started=" + (_loopbackStarted ? "true" : "false")
+                    + " capturedFrames=" + loopback.CapturedFrames.ToString(CultureInfo.InvariantCulture)
+                    + " silenceFrames=" + loopback.SilenceFrames.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (microphone != null)
+            {
+                microphone.Stop();
+                AppLog.Line(
+                    "audio: microphone stop requested reason=" + reason
+                    + " started=" + (_micStarted ? "true" : "false")
+                    + " capturedFrames=" + microphone.CapturedFrames.ToString(CultureInfo.InvariantCulture)
+                    + " silenceFrames=" + microphone.SilenceFrames.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if ((loopback != null && !_loopbackStarted) || (microphone != null && !_micStarted))
+            {
+                DisposeAudio();
             }
         }
 
         /// <summary>
-        /// Releases this segment's loopback writer and pipe. Call after ffmpeg exited.
+        /// Releases this segment's audio writers and pipes. Call after ffmpeg exited.
         /// </summary>
         /// <remarks>
-        /// Side effects: joins the writer briefly and closes the pipe; see
+        /// Side effects: joins each writer briefly and closes its pipe; see
         /// <see cref="LoopbackCapture.Dispose"/>. Idempotent, so the pause, stop and
         /// finalise paths can all call it. The counters are logged by Dispose itself,
         /// after the final numbers are known.
         /// </remarks>
-        private void DisposeLoopback()
+        private void DisposeAudio()
         {
             LoopbackCapture loopback = _loopback;
+            LoopbackCapture microphone = _micCapture;
             _loopback = null;
             _loopbackStarted = false;
             _audioPipe = null;
+            _micCapture = null;
+            _micStarted = false;
+            _micPipe = null;
             if (loopback != null)
             {
                 loopback.Dispose();
+            }
+            if (microphone != null)
+            {
+                microphone.Dispose();
             }
         }
 
@@ -2678,7 +2813,7 @@ namespace SnipVid
 
             // The child goes first: two captures of one output at once would make
             // the probe's verdict about the machine unreliable.
-            StopLoopback("encoder-retry");
+            StopAudio("encoder-retry");
             RecorderStop outcome = recorder.Stop();
             LogRecorderStop(recorder, outcome);
 
@@ -2694,7 +2829,7 @@ namespace SnipVid
                 AppLog.Line("record: aborted, " + failure);
                 Inform(failure);
                 recorder.Dispose();
-                DisposeLoopback();
+                DisposeAudio();
                 _recorder = null;
                 session.DiscardScratch();
                 Finish();
@@ -2709,7 +2844,7 @@ namespace SnipVid
 
             AppLog.Line("encoder: switching " + previous + " -> " + fresh.Id);
             recorder.Dispose();
-            DisposeLoopback();
+            DisposeAudio();
             _recorder = null;
             _encoder = fresh;
             _encoderFromCache = false;
@@ -2740,7 +2875,7 @@ namespace SnipVid
             // Safety net: every path above already released it, but a capture that
             // ends through an unexpected branch must not leave a pipe or a background
             // writer behind.
-            DisposeLoopback();
+            DisposeAudio();
 
             _session = null;
             _ffmpeg = null;
